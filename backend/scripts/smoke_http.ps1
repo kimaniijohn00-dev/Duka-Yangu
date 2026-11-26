@@ -31,9 +31,10 @@
 # - Per-endpoint guards: entry 0 admitted calls (limit 20/min), transcribe 0
 #   (limit 10/min), explain 0 (limit 10/min), passport creates 2
 #   (limit 10/min), public lender views 3 (limit 30/min). The missing-Origin
-#   probes (Invoke-WebRequest and HttpClient alike) are rejected at the
-#   Origin check before any per-endpoint guard, AI charge or write, so they
-#   consume no quota either (proved by the AI counter check in section 9).
+#   probes (Invoke-WebRequest, HttpClient and curl.exe alike) are rejected
+#   at the central Origin middleware before any per-endpoint guard, AI
+#   charge or write, so they consume no quota either (proved by the AI
+#   counter check in section 9).
 # - Status codes work on both Windows PowerShell 5.1 and PowerShell 7+:
 #   PS7 uses -SkipHttpErrorCheck so statuses arrive on the response object;
 #   5.1 reads them from the exception, with a message-text fallback. A -1
@@ -469,14 +470,26 @@ try {
         # first, then prove they did not move.
         $aiBefore = (& $Python (Join-Path $BackendDir "scripts\smoke_counters.py") `
             --db $TempDb 2>&1 | Select-Object -Last 1 | ConvertFrom-Json).ai_calls_total
-        $noOrigin = Send-PostJson "$Base/api/entry" @{ text = "sold sugar" } $sessA $null
+        # Invoke-WebRequest PERSISTS a -Headers Origin into the
+        # WebRequestSession's default headers (proved against a header-echo
+        # server: after the register call, sessA.Headers holds Origin), so
+        # the original session would silently re-send the allowed Origin
+        # on every "no Origin" probe. Use a fresh session carrying ONLY
+        # Shop A's cookies, with zero default headers.
+        $noOriginSess = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+        foreach ($c in $sessA.Cookies.GetCookies([System.Uri]$Base)) { $noOriginSess.Cookies.Add($c) }
+        Write-Output "      sessA default headers (leaked by earlier Origin calls): $($sessA.Headers.Count) keys=[$($sessA.Headers.Keys -join ',')]"
+        Write-Output "      IWR no-Origin session default headers: $($noOriginSess.Headers.Count) (must be 0); only Shop A cookies copied"
+        Write-Output "      IWR entry/confirm headers sent: Headers=@{} (no Origin key, no Referer key) on the clean session above"
+        Write-Output "      IWR transcribe headers sent: no -Headers argument at all (no Origin, no Referer) on the clean session"
+        $noOrigin = Send-PostJson "$Base/api/entry" @{ text = "sold sugar" } $noOriginSess $null
         Report "POST /api/entry with no Origin" 403 $noOrigin.status
-        $noOriginConfirm = Send-PostJson "$Base/api/transactions/confirm" @{ id = $draftA } $sessA $null
+        $noOriginConfirm = Send-PostJson "$Base/api/transactions/confirm" @{ id = $draftA } $noOriginSess $null
         Report "POST /api/transactions/confirm with no Origin" 403 $noOriginConfirm.status
         try {
             $noOriginTxParams = @{ Method = "Post"; Uri = "$Base/api/transcribe";
                 ContentType = "multipart/form-data; boundary=$boundary"; Body = $mpBody;
-                WebSession = $sessA; UseBasicParsing = $true; TimeoutSec = 10 }
+                WebSession = $noOriginSess; UseBasicParsing = $true; TimeoutSec = 10 }
             $noOriginTxResp = Invoke-SmokeRequest $noOriginTxParams
             $noOriginTx = [int]$noOriginTxResp.StatusCode
         } catch { $noOriginTx = (New-TransportResult $_ "$Base/api/transcribe").status }
@@ -484,15 +497,15 @@ try {
         $evilConfirm = Send-PostJson "$Base/api/transactions/confirm" @{ id = $draftA } $sessA "https://evil.example"
         Report "POST /api/transactions/confirm with foreign Origin" 403 $evilConfirm.status
         # --- 9b. Same probes with NO implicit headers possible ---------------
-        # The Invoke-WebRequest probes above pass an empty @{} hashtable (entry,
-        # confirm) or no -Headers at all (transcribe), plus the login cookie
-        # from the session jar. Print exactly that, then repeat all three
-        # probes through System.Net.Http.HttpClient, which cannot add Origin
-        # or Referer on its own. If IWR and HttpClient disagree, the extra
-        # header came from the IWR stack; if both pass, it came from the
-        # path between client and server.
-        Write-Output "      IWR no-Origin probe headers: no Origin key (empty @{}), no Referer key; entry/confirm/transcribe alike"
-        Write-Output "      WebSession default headers on sessA: $($sessA.Headers.Count) (cookies live in the jar, not headers)"
+        # The Invoke-WebRequest probes above now run on a clean session
+        # (cookies only, zero default headers, printed above), because the
+        # original sessA carries a leaked Origin default header. Repeat all
+        # three probes through System.Net.Http.HttpClient and curl.exe,
+        # which cannot add Origin or Referer on their own. If the clean
+        # IWR, HttpClient and curl probes all return 403, the app rejects
+        # truly headerless requests; the earlier pass-through was the
+        # session's leaked Origin, not the app.
+        Write-Output "      WebSession default headers on sessA: $($sessA.Headers.Count) keys=[$($sessA.Headers.Keys -join ',')] (leaked Origin - why the clean session above is required)"
         Add-Type -AssemblyName System.Net.Http
         $hcHandler = New-Object System.Net.Http.HttpClientHandler
         $hcJar = New-Object System.Net.CookieContainer
@@ -513,12 +526,25 @@ try {
         $hcConfirm = Send-HcPost $hcClient $Base "/api/transactions/confirm" $hcConfirmContent
         Report "POST /api/transactions/confirm with no Origin (HttpClient)" 403 $hcConfirm
         $hcMp = New-Object System.Net.Http.MultipartFormDataContent
-        $hcBytes = New-Object System.Net.Http.ByteArrayContent([System.Text.Encoding]::UTF8.GetBytes("not-a-real-wav"))
+        $hcBytes = [System.Net.Http.ByteArrayContent]::new([System.Text.Encoding]::UTF8.GetBytes("not-a-real-wav"))
         $hcMp.Add($hcBytes, "audio", "clip.wav")
         Write-Output "      HttpClient transcribe content headers: $($hcMp.Headers.ToString().Replace("`r`n", '; '))"
         $hcTx = Send-HcPost $hcClient $Base "/api/transcribe" $hcMp
         Report "POST /api/transcribe with no Origin (HttpClient)" 403 $hcTx
         $hcClient.Dispose()
+        # --- 9c. Same probes with curl.exe (adds no Origin/Referer itself) ---
+        $cookieHeader = ($sessA.Cookies.GetCookies([System.Uri]$Base) | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join "; "
+        Write-Output "      curl entry/confirm headers sent: Content-Type=application/json; Cookie=<masked, $($cookieHeader.Length) chars>; Origin=<absent>; Referer=<absent>"
+        $curlEntry = & curl.exe -s -o NUL -w "%{http_code}" -X POST -H "Content-Type: application/json" -H "Cookie: $cookieHeader" --data-raw '{"text":"sold sugar"}' "$Base/api/entry"
+        Report "POST /api/entry with no Origin (curl.exe)" 403 ([int]$curlEntry)
+        $curlConfirm = & curl.exe -s -o NUL -w "%{http_code}" -X POST -H "Content-Type: application/json" -H "Cookie: $cookieHeader" --data-raw ('{"id":' + $draftA + '}') "$Base/api/transactions/confirm"
+        Report "POST /api/transactions/confirm with no Origin (curl.exe)" 403 ([int]$curlConfirm)
+        $wavPath = Join-Path $TempDir ("duka-smoke-{0}.wav" -f [Guid]::NewGuid().ToString("N"))
+        [System.IO.File]::WriteAllBytes($wavPath, [System.Text.Encoding]::UTF8.GetBytes("not-a-real-wav"))
+        Write-Output "      curl transcribe headers sent: Cookie=<masked>; Origin=<absent>; Referer=<absent>; Content-Type=multipart/form-data (curl-generated)"
+        $curlTx = & curl.exe -s -o NUL -w "%{http_code}" -X POST -H "Cookie: $cookieHeader" -F "audio=@$wavPath;filename=clip.wav;type=audio/wav" "$Base/api/transcribe"
+        Report "POST /api/transcribe with no Origin (curl.exe)" 403 ([int]$curlTx)
+        Remove-Item $wavPath -Force -ErrorAction SilentlyContinue
         $aiAfter = (& $Python (Join-Path $BackendDir "scripts\smoke_counters.py") `
             --db $TempDb 2>&1 | Select-Object -Last 1 | ConvertFrom-Json).ai_calls_total
         if ($aiAfter -eq $aiBefore) {

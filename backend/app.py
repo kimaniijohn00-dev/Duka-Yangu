@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 
 from auth_routes import router as auth_router
@@ -110,6 +110,61 @@ def ensure_demo_seed() -> None:
 
 app = FastAPI(title="Duka-Yangu API", lifespan=lifespan)
 app.include_router(auth_router)
+
+# Methods that change state. Every such request under /api must pass the
+# Origin gate below before routing, auth, AI work, quota charges or writes.
+STATE_CHANGING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+
+def _origin_gate_applies(scope) -> bool:
+    """True when the central Origin gate must run for this ASGI scope."""
+    if scope.get("type") != "http":
+        return False
+    if scope.get("method") not in STATE_CHANGING_METHODS:
+        return False
+    path = scope.get("path") or ""
+    return path == "/api" or path.startswith("/api/")
+
+
+class OriginCheckMiddleware:
+    """The one central Origin check for state-changing /api requests.
+
+    Pure ASGI middleware, so it runs before routing and before every
+    handler, dependency, AI call, quota charge and database write. It
+    reuses services.auth._check_origin: the Origin must be our own origin
+    (scheme + host of this request) or DUKA_ALLOWED_ORIGINS; when Origin
+    is absent a same-site Referer is accepted instead; a missing Origin
+    with no same-site Referer (and any foreign or "null" Origin) is 403.
+
+    There is deliberately NO development-mode exemption: DUKA_ENV is
+    never consulted here, so the gate behaves identically in development
+    and production. The only configured allowance is the explicit
+    DUKA_ALLOWED_ORIGINS allow-list, which an operator sets on purpose;
+    it never widens itself in development.
+
+    Handlers and the auth service still call the same _check_origin
+    function, so direct in-process callers (the existing unit tests)
+    get the identical check; over HTTP this middleware always runs
+    first, so a rejected request reaches none of them.
+    """
+
+    def __init__(self, asgi_app):
+        self.app = asgi_app
+
+    async def __call__(self, scope, receive, send):
+        if _origin_gate_applies(scope):
+            try:
+                _check_origin(Request(scope))
+            except HTTPException as exc:
+                response = JSONResponse(
+                    {"detail": exc.detail}, status_code=exc.status_code
+                )
+                await response(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(OriginCheckMiddleware)
 
 
 class EntryIn(BaseModel):

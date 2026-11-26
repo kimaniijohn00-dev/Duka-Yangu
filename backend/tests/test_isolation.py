@@ -422,3 +422,52 @@ def test_route_inventory_guard():
             if authmod.require_user not in calls:
                 uncovered.append(f"{method} {route.path}")
     assert uncovered == []
+
+
+def test_origin_gate_covers_every_state_changing_route():
+    """Every state-changing /api route must pass the central Origin gate.
+
+    Fails when the middleware is removed, and when any present or future
+    state-changing /api route falls outside _origin_gate_applies (for
+    example a route registered outside /api or an exempted method).
+    Register, login and logout are state-changing and must be covered.
+    """
+    assert any(
+        mw.cls is appmod.OriginCheckMiddleware for mw in appmod.app.user_middleware
+    ), "OriginCheckMiddleware is not installed on the app"
+
+    def all_routes(routes):
+        # FastAPI may keep an included router as one pseudo-route; expand
+        # it so the auth routes are inventoried too.
+        for route in routes:
+            if isinstance(route, APIRoute):
+                yield route
+            sub = getattr(route, "original_router", None)
+            if sub is not None:
+                yield from all_routes(sub.routes)
+
+    uncovered = []
+    covered = set()
+    for route in all_routes(appmod.app.routes):
+        methods = set(route.methods or []) - {"HEAD", "OPTIONS"}
+        for method in methods:
+            if method not in appmod.STATE_CHANGING_METHODS:
+                continue
+            if not (route.path == "/api" or route.path.startswith("/api/")):
+                continue
+            covered.add((method, route.path))
+            scope = {"type": "http", "method": method, "path": route.path}
+            if not appmod._origin_gate_applies(scope):
+                uncovered.append(f"{method} {route.path}")
+    assert uncovered == []
+    for expected in [
+        ("POST", "/api/auth/register"),
+        ("POST", "/api/auth/login"),
+        ("POST", "/api/auth/logout"),
+        ("POST", "/api/entry"),
+        ("POST", "/api/transactions/confirm"),
+        ("POST", "/api/transcribe"),
+        ("POST", "/api/passports"),
+        ("POST", "/api/passports/{passport_id}/revoke"),
+    ]:
+        assert expected in covered, f"{expected} not inventoried as gated"

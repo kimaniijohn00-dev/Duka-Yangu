@@ -1,8 +1,9 @@
 # Known issues (v2)
 
-## Missing Origin header is not rejected (found by the real-HTTP smoke test)
-- POST /api/entry, /api/transactions/confirm and /api/transcribe with NO Origin header are processed instead of returning 403, and the AI usage counters move (0 -> 4).
-- A foreign Origin is correctly rejected (403).
-- Smoke test result: PASS 54, FAIL 4. Unit tests: 206 passed (they do not cover this case).
-- Cause not yet confirmed: the app, the smoke script, or both. Next step: run the investigation prompt, add one central Origin check, add in-process tests for missing, foreign and correct Origin.
-- BLOCKER: do not deploy v2 or merge it into main until this is fixed and the smoke test shows FAIL 0.
+## Missing Origin header is not rejected (found by the real-HTTP smoke test) — RESOLVED
+
+- Was: POST /api/entry, /api/transactions/confirm and /api/transcribe with NO Origin header were processed instead of returning 403, and the AI usage counters moved (0 -> 4). A foreign Origin was correctly rejected (403).
+- Root cause: the smoke script, not the app. `Invoke-WebRequest` persists a `-Headers` Origin into the `WebRequestSession`'s default headers (proved against a local header-echo server: after registration the session held one default header, `Origin`, and a later "no Origin" request arrived at the server with that allowed Origin resent). The probes were never headerless, so they legitimately passed the app's Origin check, reached the handlers and charged quota. The app's `_check_origin` has no branch that lets a request with no Origin and no Referer through: in-process ASGI probes and headerless HttpClient/curl.exe probes returned 403 with unchanged counters even before the hardening below.
+- Fix: the smoke script now prints the exact headers it sends and runs the no-Origin probes on a fresh cookie-only session (zero default headers), plus HttpClient and curl.exe cross-checks (sections 9/9b/9c). The app was also hardened with ONE central check: `OriginCheckMiddleware` in backend/app.py covers every state-changing method under /api (including register, login and logout) before routing, AI calls, quota charges and writes, with no development-mode exemption. `test_origin_gate_covers_every_state_changing_route` fails if any state-changing /api route falls outside the gate.
+- Evidence: `powershell -ExecutionPolicy Bypass -File backend/scripts/smoke_http.ps1` -> PASS 64, FAIL 0, AI counters 0 -> 0. Unit tests -> 223 passed, including new real-ASGI tests in backend/tests/test_origin_asgi.py (missing, foreign and `null` Origin -> 403 with unchanged database/counters; correct Origin and same-site Referer pass).
+- The do-not-deploy blocker for this issue is lifted by that evidence. (No deployment was performed as part of this fix.)

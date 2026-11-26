@@ -56,7 +56,7 @@ the system temp directory and are deleted at the end, even on failure.
 | Shop A creates a passport; Shop B's list omits it; Shop B revoking it or reading its activity gets 404; Shop A revokes it | Passports are per-shop for list, revoke and activity |
 | The public lender link returns 200 with no login, 410 after revoke, and an unknown token returns 404 | Lender links stay login-free and die on revoke without leaking other states |
 | `GET` ledger/summary with `?shop_id=B` still return Shop A's data; `POST` passports with `shop_id=B` in the body creates a passport owned by Shop A only | A client-supplied shop id is ignored everywhere, in query and body |
-| `POST` entry, confirm and transcribe with no `Origin`, and `POST` confirm with a foreign `Origin`, all return 403, and the AI usage counters do not move | State-changing requests require a same-origin (or allow-listed) origin, containing CSRF with cookie auth; rejection happens before any AI call, quota charge or write |
+| `POST` entry, confirm and transcribe with no `Origin` (Invoke-WebRequest on a clean cookie-only session, `HttpClient`, and `curl.exe`), and `POST` confirm with a foreign `Origin`, all return 403, and the AI usage counters do not move | State-changing requests require a same-origin (or allow-listed) origin, containing CSRF with cookie auth; rejection happens in the central Origin middleware before any AI call, quota charge or write |
 | Reusing Shop A's code and a wrong code both return the same generic 403; a weak PIN returns 422; the same code then registers Shop C with a strong PIN | Codes are single-use, errors reveal nothing, weak PINs never consume a code |
 | Login `Set-Cookie` carries HttpOnly and SameSite=Lax, and no Secure flag in development mode | The session cookie has its hardening flags, with the documented local-http exception |
 | Logout returns 200; anonymous `GET /api/auth/me` and a replay of the pre-logout cookie both return 401 | Logout revokes the session server-side, it is not just a client-side cookie delete |
@@ -74,20 +74,27 @@ label. A `-1` therefore means the request never produced a readable HTTP
 response (transport failure, proxy interference, or timeout) — not that the
 app returned an odd status.
 
-## Ruling out implicit headers (section 9b)
+## Ruling out implicit headers (sections 9, 9b, 9c)
 
 The no-Origin probes must prove the app rejects requests that truly carry no
 `Origin` and no `Referer` — not requests where the HTTP stack quietly added
-one. So the script prints exactly what it hands the stack (an empty header
-hashtable, or no headers at all, plus the login cookie) and the session's
-default-header count, then repeats all three probes through a bare
-`System.Net.Http.HttpClient` with zero default request headers and only the
-copied cookies. HttpClient cannot add `Origin` or `Referer` on its own.
-Reading the verdict: if the HttpClient probes return 403 while the
-Invoke-WebRequest ones pass, the extra header came from the
-Invoke-WebRequest stack; if both pass, it came from the path between client
-and server (proxy, filter, or agent) — the app itself rejects headerless
-requests, proven in-process with byte-exact header visibility.
+one. This is not hypothetical: `Invoke-WebRequest` persists a `-Headers`
+`Origin` into the `WebRequestSession`'s default headers. Proved against a
+local header-echo server: after the register call the session held exactly
+one default header, `Origin`, and a later "no Origin" request on that
+session arrived at the server with that allowed `Origin` resent. The old
+probes therefore were not headerless at all, reached the handlers (409 on
+confirm, 502 from the AI layer on transcribe) and charged AI quota.
+
+The fix: section 9 prints the exact headers handed to the stack and runs
+the Invoke-WebRequest probes on a fresh cookie-only session (zero default
+headers, printed), then repeats all three probes through a bare
+`System.Net.Http.HttpClient` (section 9b) and `curl.exe` (section 9c),
+neither of which can add `Origin` or `Referer` on its own. All three
+transports must return 403 and the AI counters must not move. If a future
+run shows Invoke-WebRequest passing while HttpClient/curl return 403,
+the extra header came from the Invoke-WebRequest session again — check
+the printed default-header keys first.
 
 ## Rate limits
 
