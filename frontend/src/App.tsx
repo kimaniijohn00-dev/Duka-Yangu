@@ -167,18 +167,31 @@ function TimelineRow({ entry }: { entry: Entry }): JSX.Element {
   )
 }
 
+/** Normalised group key: trim, collapse spaces, lower-case, drop simple punctuation. */
+function customerKey(name: string): string {
+  return name.trim().replace(/\s+/g, ' ').toLowerCase().replace(/[.'`,\-_]/g, '').replace(/\s+/g, ' ').trim()
+}
+
+interface CustomerGroup { key: string; name: string; given: number; received: number; last: string; entries: Entry[] }
+
 function CustomersList({ ledger, onSpeak }: { ledger: Entry[]; onSpeak: () => void }): JSX.Element {
-  const map = new Map<string, { name: string; given: number; received: number; last: string }>()
+  const [selected, setSelected] = useState<string | null>(null)
+  const map = new Map<string, CustomerGroup>()
   for (const e of ledger) {
     if (!e.counterparty) continue
     if (e.type !== 'credit_given' && e.type !== 'credit_received') continue
-    const cur = map.get(e.counterparty) ?? { name: e.counterparty, given: 0, received: 0, last: e.occurred_at }
+    const key = customerKey(e.counterparty)
+    if (!key) continue
+    const cur = map.get(key) ?? { key, name: e.counterparty.trim().replace(/\s+/g, ' '), given: 0, received: 0, last: e.occurred_at, entries: [] }
     if (e.type === 'credit_given') cur.given += Math.round(e.amount_kes)
     else cur.received += Math.round(e.amount_kes)
     if (e.occurred_at > cur.last) cur.last = e.occurred_at
-    map.set(e.counterparty, cur)
+    cur.entries.push(e)
+    map.set(key, cur)
   }
-  const rows = [...map.values()].sort((a, b) => (b.given - b.received) - (a.given - a.received))
+  const rows = [...map.values()].sort((a, b) => Math.max(0, b.given - b.received) - Math.max(0, a.given - a.received))
+  const totalOwed = rows.reduce((sum, c) => sum + Math.max(0, c.given - c.received), 0)
+
   if (rows.length === 0) {
     return (
       <div className="empty-state">
@@ -187,16 +200,47 @@ function CustomersList({ ledger, onSpeak }: { ledger: Entry[]; onSpeak: () => vo
       </div>
     )
   }
+
+  const active = selected ? map.get(selected) : undefined
+  if (active) {
+    const timeline = [...active.entries].sort((a, b) => (a.occurred_at < b.occurred_at ? 1 : -1))
+    return (
+      <div>
+        <button type="button" className="btn linklike" onClick={() => setSelected(null)}>{STR.customers.back}</button>
+        <h3 className="customer-name">{active.name}</h3>
+        <p className="customer-meta">{STR.customers.stillToPay}: <span className="money">{formatKES(Math.max(0, active.given - active.received))}</span></p>
+        <h4>{STR.customers.timelineTitle}</h4>
+        <ul className="timeline-list">
+          {timeline.map((e) => (
+            <li key={e.id} className="timeline-row">
+              <span className={`badge badge-${e.type}`}>{TYPE_LABELS[e.type]}</span>
+              <div className="ledger-details">
+                <span className="ledger-item">{formatQuantity(e.quantity)} {e.unit} {e.item}</span>
+                <span className="ledger-meta">{formatWhen(e.occurred_at)}</span>
+              </div>
+              <strong className="ledger-amount money">{formatKES(e.amount_kes)}</strong>
+            </li>
+          ))}
+        </ul>
+        <p className="disclaimer">{STR.credit.disclaimerFallback}</p>
+      </div>
+    )
+  }
+
   return (
     <>
+      <p className="owed-summary">{STR.customers.owedToYou}: <strong className="money">{formatKES(totalOwed)}</strong></p>
+      <p className="hint">{STR.customers.tapHint}</p>
       <ul className="customer-list">
         {rows.map((c) => (
-          <li key={c.name} className="customer-row">
-            <strong className="customer-name">{c.name}</strong>
-            <span className="customer-meta">{STR.customers.given}: <span className="money">{formatKES(c.given)}</span></span>
-            <span className="customer-meta">{STR.customers.received}: <span className="money">{formatKES(c.received)}</span></span>
-            <span className="customer-meta">{STR.customers.stillToPay}: <span className="money">{formatKES(Math.max(0, c.given - c.received))}</span></span>
-            <span className="customer-meta">{STR.customers.lastSeen} {formatWhen(c.last)}</span>
+          <li key={c.key}>
+            <button type="button" className="customer-main" onClick={() => setSelected(c.key)} aria-label={`${c.name}, ${STR.customers.stillToPay} ${formatKES(Math.max(0, c.given - c.received))}`}>
+              <strong className="customer-name">{c.name}</strong>
+              <span className="customer-meta">{STR.customers.given}: <span className="money">{formatKES(c.given)}</span></span>
+              <span className="customer-meta">{STR.customers.received}: <span className="money">{formatKES(c.received)}</span></span>
+              <span className="customer-meta">{STR.customers.stillToPay}: <span className="money">{formatKES(Math.max(0, c.given - c.received))}</span></span>
+              <span className="customer-meta">{STR.customers.lastSeen} {formatWhen(c.last)}</span>
+            </button>
           </li>
         ))}
       </ul>
@@ -343,6 +387,9 @@ export default function App(): JSX.Element {
   const [moreView, setMoreView] = useState<'menu' | 'passport'>('menu')
   const [showType, setShowType] = useState(false)
   const [savedNote, setSavedNote] = useState(false)
+  const [showGuide, setShowGuide] = useState(false)
+  const [guideStep, setGuideStep] = useState(0)
+  const [moneyHintSeen, setMoneyHintSeen] = useState(false)
   // Theme lives only in memory and always starts light: the header toggle
   // is the only way to get the dark theme. Nothing is stored anywhere.
   const [theme, setTheme] = useState<'light' | 'dark'>('light')
@@ -436,6 +483,7 @@ export default function App(): JSX.Element {
     setAuthNotice(notice)
     setShowType(false)
     setSavedNote(false)
+    setShowGuide(false)
     setMoreView('menu')
     setTab('credit')
   }
@@ -444,9 +492,18 @@ export default function App(): JSX.Element {
     clearShopData(STR.app.sessionExpired)
   }
 
-  function handleLoggedIn(session: Session): void {
+  function handleLoggedIn(session: Session, registered = false): void {
     setMe(session)
     setAuthNotice(null)
+    setTab('today')
+    if (registered) {
+      setGuideStep(0)
+      setShowGuide(true)
+    }
+  }
+
+  function closeGuide(): void {
+    setShowGuide(false)
     setTab('today')
   }
 
@@ -718,7 +775,30 @@ export default function App(): JSX.Element {
   }
 
   return (
-    <main className="app">
+    <main className="app" id="main-content" tabIndex={-1}>
+      <a className="skip-link" href="#main-content">{STR.app.skip}</a>
+      {showGuide && me && (
+        <div className="guide-sheet" role="dialog" aria-modal="true" aria-label={guideStep === 0 ? STR.guide.title1 : guideStep === 1 ? STR.guide.title2 : STR.guide.title3}>
+          <p className="step-progress-label">{STR.guide.step} {guideStep + 1} {STR.guide.of} 3</p>
+          {guideStep === 0 && (<><h2 className="sheet-title">{STR.guide.title1}</h2><p className="sheet-hint">{STR.guide.body1}</p></>)}
+          {guideStep === 1 && (<><h2 className="sheet-title">{STR.guide.title2}</h2><p className="sheet-hint">{STR.guide.body2}</p></>)}
+          {guideStep === 2 && (
+            <>
+              <h2 className="sheet-title">{STR.guide.title3}</h2>
+              <p className="sheet-hint">{STR.guide.body3}</p>
+              <p className="guide-example">{STR.guide.example}</p>
+              <button type="button" className="btn primary block sheet-stop" onClick={() => { closeGuide(); void handleMic() }}>{STR.guide.speak}</button>
+              <button type="button" className="btn linklike" onClick={() => { closeGuide(); setShowType(true); setText(STR.guide.example); window.setTimeout(() => entryBoxRef.current?.focus(), 50) }}>{STR.guide.typeInstead}</button>
+            </>
+          )}
+          <div className="row">
+            {guideStep > 0 && guideStep < 2 && (<button type="button" className="btn secondary" onClick={() => setGuideStep(guideStep - 1)}>{STR.guide.back}</button>)}
+            {guideStep < 2 && (<button type="button" className="btn primary" onClick={() => setGuideStep(guideStep + 1)}>{STR.guide.next}</button>)}
+          </div>
+          <button type="button" className="btn linklike" onClick={closeGuide}>{STR.guide.skip}</button>
+        </div>
+      )}
+      {showGuide && me && <div className="sheet-scrim" aria-hidden="true" />}
       <header className="app-header">
         <div className="topbar">
           <h1 className="brand">{STR.app.name}</h1>
@@ -823,10 +903,16 @@ export default function App(): JSX.Element {
               </div>
             </div>
             <p className="leftover">{STR.entries.leftOver}: <strong className="money">{formatKES(leftOver)}</strong></p>
+            {!moneyHintSeen && (
+              <p className="hint money-hint">
+                {STR.entries.inMinusOutHint}{' '}
+                <button type="button" className="btn linklike hint-action" onClick={() => setMoneyHintSeen(true)}>{STR.entries.gotIt}</button>
+              </p>
+            )}
           </section>
           {savedNote && (
             <div className="saved-bar" role="status">
-              <span>{STR.entries.savedNoUndo}</span>
+              <span>{STR.entries.saved}</span>
               <button type="button" className="btn secondary saved-action" onClick={() => { setSavedNote(false); void handleMic() }}>{STR.entries.addAnother}</button>
             </div>
           )}
