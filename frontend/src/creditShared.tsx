@@ -34,7 +34,7 @@ export function ScoreRing({
         height="150"
         viewBox="0 0 150 150"
         role="img"
-        aria-label={`Credit score ${score} out of 100, band ${band}`}
+        aria-label={`${STR.credit.scoreTitle} ${score} ${STR.credit.scoreOutOf} ${band}`}
       >
         <circle cx="75" cy="75" r={radius} fill="none" style={{ stroke: 'var(--line)' }} strokeWidth="16" />
         <circle cx="75" cy="75" r={radius} fill="none" style={{ stroke: 'var(--track)' }} strokeWidth="14" />
@@ -132,12 +132,13 @@ export interface LoanFigures {
 export function LoanCard({ loan }: { loan: LoanFigures }): JSX.Element {
   return (
     <div>
-      <p className="loan-big">{formatKES(loan.safe_loan_kes)}</p>
+      <p className="loan-big money">{formatKES(loan.safe_loan_kes)}</p>
       <p>
-        about {formatKES(loan.monthly_repayment_kes)} a month for{' '}
-        {loan.term_months} months
+        {STR.credit.loanAbout} {formatKES(loan.monthly_repayment_kes)} {STR.credit.loanPerMonth}{' '}
+        {loan.term_months} {STR.credit.loanMonths}
       </p>
       {loan.loan_reasoning && <p className="hint">{loan.loan_reasoning}</p>}
+      <p className="disclaimer">{STR.credit.disclaimerFallback}</p>
     </div>
   )
 }

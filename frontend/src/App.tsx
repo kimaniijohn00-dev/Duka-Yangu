@@ -42,22 +42,31 @@ function readBackSentence(
 ): string {
   const what = `${formatQuantity(quantity)} ${unit} ${item}`.trim()
   const money = formatKES(amountKes)
+  const r = STR.entries.readback
   switch (type) {
     case 'sale':
-      return `Sale: ${what} for ${money}.`
+      return `${r.sold} ${what}, ${money}`
     case 'purchase':
-      return `Purchase for the shop: ${what} for ${money}.`
+      return `${r.bought}: ${what}, ${money}`
     case 'expense':
-      return `Expense: ${what} for ${money}.`
+      return `${r.spent} ${what}, ${money}`
     case 'credit_given':
       return counterparty
-        ? `Credit given to ${counterparty}: ${what} for ${money} (to be paid later).`
-        : `Credit given: ${what} for ${money} (to be paid later).`
+        ? `${r.creditGiven} ${counterparty}: ${what}, ${money} (${r.toBePaidLater})`
+        : `${r.creditGivenNoName}: ${what}, ${money} (${r.toBePaidLater})`
     case 'credit_received':
       return counterparty
-        ? `Credit received from ${counterparty}: ${money} for ${what}.`
-        : `Credit received: ${money} for ${what}.`
+        ? `${r.creditReceived} ${counterparty}: ${money} ${r.forWord} ${what}`
+        : `${r.creditReceivedNoName}: ${money} ${r.forWord} ${what}`
   }
+}
+
+function formatTime(iso: string): string {
+  return new Date(iso).toLocaleTimeString('en-KE', { hour: '2-digit', minute: '2-digit' })
+}
+
+function formatTodayDate(): string {
+  return new Date().toLocaleDateString('en-KE', { weekday: 'long', day: 'numeric', month: 'long' })
 }
 
 function isToday(iso: string): boolean {
@@ -95,8 +104,8 @@ function dayLabel(iso: string): string {
   const diffDays = Math.round(
     (startOf(now) - startOf(d)) / (24 * 60 * 60 * 1000),
   )
-  if (diffDays <= 0) return 'Today'
-  if (diffDays === 1) return 'Yesterday'
+  if (diffDays <= 0) return STR.entries.dayToday
+  if (diffDays === 1) return STR.entries.dayYesterday
   return d.toLocaleDateString('en-KE', {
     weekday: 'short',
     day: 'numeric',
@@ -125,6 +134,75 @@ function useOnline(): boolean {
     }
   }, [])
   return online
+}
+
+type NavTab = 'today' | 'customers' | 'credit' | 'more'
+
+function useSlowConnection(): boolean {
+  const [slow, setSlow] = useState<boolean>(() => {
+    const c = (navigator as Navigator & { connection?: { effectiveType?: string } }).connection
+    return c?.effectiveType === 'slow-2g' || c?.effectiveType === '2g'
+  })
+  useEffect(() => {
+    const nav = navigator as Navigator & { connection?: { effectiveType?: string; addEventListener?: (t: string, f: () => void) => void; removeEventListener?: (t: string, f: () => void) => void } }
+    const conn = nav.connection
+    if (!conn?.addEventListener) return
+    const update = (): void => setSlow(conn.effectiveType === 'slow-2g' || conn.effectiveType === '2g')
+    conn.addEventListener('change', update)
+    return () => conn.removeEventListener?.('change', update)
+  }, [])
+  return slow
+}
+
+function TimelineRow({ entry }: { entry: Entry }): JSX.Element {
+  return (
+    <li className="timeline-row">
+      <span className={`badge badge-${entry.type}`}>{TYPE_LABELS[entry.type]}</span>
+      <div className="ledger-details">
+        <span className="ledger-item">{formatQuantity(entry.quantity)} {entry.unit} {entry.item}</span>
+        <span className="ledger-meta">{formatTime(entry.occurred_at)}</span>
+      </div>
+      <strong className="ledger-amount money">{formatKES(entry.amount_kes)}</strong>
+    </li>
+  )
+}
+
+function CustomersList({ ledger, onSpeak }: { ledger: Entry[]; onSpeak: () => void }): JSX.Element {
+  const map = new Map<string, { name: string; given: number; received: number; last: string }>()
+  for (const e of ledger) {
+    if (!e.counterparty) continue
+    if (e.type !== 'credit_given' && e.type !== 'credit_received') continue
+    const cur = map.get(e.counterparty) ?? { name: e.counterparty, given: 0, received: 0, last: e.occurred_at }
+    if (e.type === 'credit_given') cur.given += Math.round(e.amount_kes)
+    else cur.received += Math.round(e.amount_kes)
+    if (e.occurred_at > cur.last) cur.last = e.occurred_at
+    map.set(e.counterparty, cur)
+  }
+  const rows = [...map.values()].sort((a, b) => (b.given - b.received) - (a.given - a.received))
+  if (rows.length === 0) {
+    return (
+      <div className="empty-state">
+        <p>{STR.customers.empty}</p>
+        <button type="button" className="btn primary" onClick={onSpeak}>{STR.customers.emptyAction}</button>
+      </div>
+    )
+  }
+  return (
+    <>
+      <ul className="customer-list">
+        {rows.map((c) => (
+          <li key={c.name} className="customer-row">
+            <strong className="customer-name">{c.name}</strong>
+            <span className="customer-meta">{STR.customers.given}: <span className="money">{formatKES(c.given)}</span></span>
+            <span className="customer-meta">{STR.customers.received}: <span className="money">{formatKES(c.received)}</span></span>
+            <span className="customer-meta">{STR.customers.stillToPay}: <span className="money">{formatKES(Math.max(0, c.given - c.received))}</span></span>
+            <span className="customer-meta">{STR.customers.lastSeen} {formatWhen(c.last)}</span>
+          </li>
+        ))}
+      </ul>
+      <p className="disclaimer">{STR.credit.disclaimerFallback}</p>
+    </>
+  )
 }
 
 /** Ledger rows grouped under Today / Yesterday / date headings. */
@@ -189,8 +267,18 @@ function MicIcon(): JSX.Element {
   )
 }
 
-function TabIcon({ kind }: { kind: 'entries' | 'credit' | 'passport' }): JSX.Element {
-  if (kind === 'entries') {
+function TabIcon({ kind }: { kind: 'today' | 'customers' | 'credit' | 'more' | 'passport' }): JSX.Element {
+  if (kind === 'customers') {
+    return (
+      <svg className="tab-icon" viewBox="0 0 20 20" aria-hidden="true"><circle cx="7" cy="6" r="2.6" fill="currentColor" /><circle cx="14" cy="7" r="2.1" fill="currentColor" /><path d="M2.5 16.5c.6-3 2.4-4.5 4.5-4.5s3.9 1.5 4.5 4.5M11.5 12.6c2 .2 3.4 1.5 4 3.9" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" /></svg>
+    )
+  }
+  if (kind === 'more') {
+    return (
+      <svg className="tab-icon" viewBox="0 0 20 20" aria-hidden="true"><circle cx="4" cy="10" r="1.7" fill="currentColor" /><circle cx="10" cy="10" r="1.7" fill="currentColor" /><circle cx="16" cy="10" r="1.7" fill="currentColor" /></svg>
+    )
+  }
+  if (kind === 'today') {
     return (
       <svg className="tab-icon" viewBox="0 0 20 20" aria-hidden="true">
         <path
@@ -250,7 +338,11 @@ function TabIcon({ kind }: { kind: 'entries' | 'credit' | 'passport' }): JSX.Ele
 
 export default function App(): JSX.Element {
   const online = useOnline()
-  const [tab, setTab] = useState<'entries' | 'credit' | 'passport'>('entries')
+  const slow = useSlowConnection()
+  const [tab, setTab] = useState<NavTab>('today')
+  const [moreView, setMoreView] = useState<'menu' | 'passport'>('menu')
+  const [showType, setShowType] = useState(false)
+  const [savedNote, setSavedNote] = useState(false)
   // Theme lives only in memory and always starts light: the header toggle
   // is the only way to get the dark theme. Nothing is stored anywhere.
   const [theme, setTheme] = useState<'light' | 'dark'>('light')
@@ -342,6 +434,9 @@ export default function App(): JSX.Element {
     setLedgerLoading(false)
     setMe(null)
     setAuthNotice(notice)
+    setShowType(false)
+    setSavedNote(false)
+    setMoreView('menu')
     setTab('credit')
   }
 
@@ -352,7 +447,7 @@ export default function App(): JSX.Element {
   function handleLoggedIn(session: Session): void {
     setMe(session)
     setAuthNotice(null)
-    setTab('entries')
+    setTab('today')
   }
 
   async function handleLogout(): Promise<void> {
@@ -377,13 +472,14 @@ export default function App(): JSX.Element {
     try {
       const clip = await recorder.stop()
       setText(await postTranscription(clip.blob))
+      setShowType(true)
       entryBoxRef.current?.focus()
     } catch (err) {
       if (isUnauthorized(err)) {
         handleUnauthorized()
         return
       }
-      setVoiceError(err instanceof Error ? err.message : 'Voice input failed. Try again.')
+      setVoiceError(err instanceof Error ? err.message : STR.entries.voiceFail)
     } finally {
       setVoice('idle')
       setVoiceSecs(0)
@@ -403,7 +499,7 @@ export default function App(): JSX.Element {
       await recorder.start()
     } catch (err) {
       recorderRef.current = null
-      setVoiceError(err instanceof Error ? err.message : 'Could not start the microphone.')
+      setVoiceError(err instanceof Error ? err.message : STR.entries.micFail)
       return
     }
     const startedAt = Date.now()
@@ -449,7 +545,7 @@ export default function App(): JSX.Element {
         return
       }
       setLedgerError(
-        err instanceof Error ? err.message : 'Could not load the ledger.',
+        err instanceof Error ? err.message : STR.entries.ledgerFail,
       )
     } finally {
       setLedgerLoading(false)
@@ -482,7 +578,7 @@ export default function App(): JSX.Element {
         handleUnauthorized()
         return
       }
-      setEntryError(err instanceof Error ? err.message : 'Please try again.')
+      setEntryError(err instanceof Error ? err.message : STR.entries.genericFail)
     } finally {
       setEntryLoading(false)
     }
@@ -557,6 +653,9 @@ export default function App(): JSX.Element {
       setDraft(null)
       setEditing(false)
       setText('')
+      setShowType(false)
+      setSavedNote(true)
+      window.setTimeout(() => setSavedNote(false), 10000)
       await loadLedger()
     } catch (err) {
       if (isUnauthorized(err)) {
@@ -564,14 +663,14 @@ export default function App(): JSX.Element {
         return
       }
       setConfirmError(
-        err instanceof Error ? err.message : 'Could not confirm. Try again.',
+        err instanceof Error ? err.message : STR.entries.confirmFail,
       )
     } finally {
       setConfirmLoading(false)
     }
   }
 
-  const shownItem = editing ? editItem || '(no item)' : (draft?.item ?? '')
+  const shownItem = editing ? editItem || STR.entries.noItem : (draft?.item ?? '')
   const shownQuantity = editing ? Number(editQuantity) || 0 : (draft?.quantity ?? 0)
   const shownAmount = editing
     ? Math.round(Number(editAmount) || 0)
@@ -585,6 +684,14 @@ export default function App(): JSX.Element {
       (e) => (e.type === 'expense' || e.type === 'purchase') && isToday(e.occurred_at),
     )
     .reduce((sum, e) => sum + Math.round(e.amount_kes), 0)
+  const leftOver = todaySales - todaySpent
+  const todayEntries = ledger.filter((e) => isToday(e.occurred_at))
+  const earlierEntries = ledger.filter((e) => !isToday(e.occurred_at))
+
+  function handleNavMic(): void {
+    setTab('today')
+    if (me) void handleMic()
+  }
 
   if (!authChecked) {
     return (
@@ -638,7 +745,7 @@ export default function App(): JSX.Element {
                 className="btn linklike"
                 onClick={() => {
                   setAuthMode('login')
-                  setTab('entries')
+                  setTab('today')
                 }}
               >
                 {STR.app.login}
@@ -659,110 +766,100 @@ export default function App(): JSX.Element {
           {STR.app.offline}
         </p>
       )}
+      {online && slow && (
+        <p className="offline-banner slow-banner" role="status">
+          {STR.app.slow}
+        </p>
+      )}
 
-      <nav className="tabs" aria-label="Sections" role="tablist">
-        <button
-          type="button"
-          role="tab"
-          className={tab === 'entries' ? 'tab active' : 'tab'}
-          aria-selected={tab === 'entries'}
-          onClick={() => setTab('entries')}
-        >
-          <TabIcon kind="entries" />
-          <span>{STR.app.tabs.entries}</span>
+      <nav className="tabs" aria-label={STR.app.sectionsLabel}>
+        <button type="button" className={tab === 'today' ? 'tab active' : 'tab'} aria-current={tab === 'today' ? 'page' : undefined} onClick={() => setTab('today')}>
+          <TabIcon kind="today" /><span>{STR.app.tabs.today}</span>
         </button>
-        <button
-          type="button"
-          role="tab"
-          className={tab === 'credit' ? 'tab active' : 'tab'}
-          aria-selected={tab === 'credit'}
-          onClick={() => setTab('credit')}
-        >
-          <TabIcon kind="credit" />
-          <span>{STR.app.tabs.credit}</span>
+        <button type="button" className={tab === 'customers' ? 'tab active' : 'tab'} aria-current={tab === 'customers' ? 'page' : undefined} onClick={() => setTab('customers')}>
+          <TabIcon kind="customers" /><span>{STR.app.tabs.customers}</span>
         </button>
-        <button
-          type="button"
-          role="tab"
-          className={tab === 'passport' ? 'tab active' : 'tab'}
-          aria-selected={tab === 'passport'}
-          onClick={() => setTab('passport')}
-        >
-          <TabIcon kind="passport" />
-          <span>{STR.app.tabs.passport}</span>
+        <button type="button" className={voice === 'recording' ? 'nav-mic recording' : 'nav-mic'} onClick={handleNavMic} disabled={voice === 'working'} aria-label={STR.app.tabs.speak}>
+          <MicIcon /><span>{STR.app.tabs.speak}</span>
+        </button>
+        <button type="button" className={tab === 'credit' ? 'tab active' : 'tab'} aria-current={tab === 'credit' ? 'page' : undefined} onClick={() => setTab('credit')}>
+          <TabIcon kind="credit" /><span>{STR.app.tabs.credit}</span>
+        </button>
+        <button type="button" className={tab === 'more' ? 'tab active' : 'tab'} aria-current={tab === 'more' ? 'page' : undefined} onClick={() => { setTab('more'); setMoreView('menu') }}>
+          <TabIcon kind="more" /><span>{STR.app.tabs.more}</span>
         </button>
       </nav>
 
+      {voice !== 'idle' && (
+        <div className="record-sheet" role="dialog" aria-label={STR.entries.recordingTitle} aria-live="polite">
+          <div className={voice === 'recording' ? 'mic-btn recording sheet-mic' : 'mic-btn sheet-mic'} aria-hidden="true"><MicIcon /></div>
+          <h2 className="sheet-title">{voice === 'recording' ? STR.entries.recordingTitle : STR.entries.voiceWorking}</h2>
+          {voice === 'recording' && <p className="sheet-hint">{STR.entries.recordingHint}</p>}
+          {voice === 'recording' && <p className="mic-timer" role="timer">{formatVoiceTime(voiceSecs)}</p>}
+          {voice === 'recording' ? (
+            <button type="button" className="btn primary block sheet-stop" onClick={() => void stopVoice()}>{STR.entries.micStop}</button>
+          ) : (
+            <p className="skeleton skeleton-text" aria-hidden="true">...</p>
+          )}
+        </div>
+      )}
+      {voice !== 'idle' && <div className="sheet-scrim" aria-hidden="true" />}
+
       <div className="panels">
-      {tab === 'entries' ? (
+      {tab === 'today' ? (
         me ? (
         <div className="entries-layout">
+          <section className="card today-head" aria-label={STR.entries.todayTotals}>
+            <h2 className="today-shop">{me.shop_name}</h2>
+            <p className="today-date">{formatTodayDate()}</p>
+            <div className="totals">
+              <div className="total">
+                <span className="total-label">{STR.entries.todaySales}</span>
+                <strong className="money">{formatKES(todaySales)}</strong>
+              </div>
+              <div className="total">
+                <span className="total-label">{STR.entries.todaySpent}</span>
+                <strong className="money">{formatKES(todaySpent)}</strong>
+              </div>
+            </div>
+            <p className="leftover">{STR.entries.leftOver}: <strong className="money">{formatKES(leftOver)}</strong></p>
+          </section>
+          {savedNote && (
+            <div className="saved-bar" role="status">
+              <span>{STR.entries.savedNoUndo}</span>
+              <button type="button" className="btn secondary saved-action" onClick={() => { setSavedNote(false); void handleMic() }}>{STR.entries.addAnother}</button>
+            </div>
+          )}
       <div className="entries-columns">
         <div className="entries-primary">
-      <section className="card" aria-label="New entry">
+      <section className="card" aria-label={STR.entries.newEntry}>
         <div className="mic-hero">
           <button
             type="button"
             className={voice === 'recording' ? 'mic-btn recording' : 'mic-btn'}
             onClick={() => void handleMic()}
             disabled={voice === 'working' || entryLoading}
-            aria-label={
-              voice === 'recording' ? STR.entries.micStop : STR.entries.micHeroLabel
-            }
+            aria-label={voice === 'recording' ? STR.entries.micStop : STR.entries.micHeroLabel}
           >
             <MicIcon />
           </button>
-          {voice === 'recording' ? (
-            <>
-              <p className="mic-timer" role="timer" aria-label={STR.entries.micListening}>
-                {formatVoiceTime(voiceSecs)}
-              </p>
-              <button
-                type="button"
-                className="btn secondary block mic-stop"
-                onClick={() => void stopVoice()}
-                disabled={entryLoading}
-              >
-                {STR.entries.micStop}
-              </button>
-            </>
-          ) : (
-            <p className="mic-caption">
-              {voice === 'working' ? STR.entries.voiceWorking : STR.entries.micHeroLabel}
-            </p>
-          )}
-        </div>
-        <div className="divider" aria-hidden="true">
-          <span>{STR.entries.typeDivider}</span>
-        </div>
-        <label className="field-label" htmlFor="entry-text">
-          {STR.entries.typeLabel}
-        </label>
-        <textarea
-          id="entry-text"
-          ref={entryBoxRef}
-          className="entry-box"
-          rows={3}
-          placeholder={STR.entries.typePlaceholder}
-          value={text}
-          onChange={(e) => setText(e.target.value)}
-          disabled={entryLoading}
-        />
-        {entryError && (
-          <p className="message error" role="alert">
-            {entryError}
-          </p>
-        )}
-        <div className="row">
-          <button
-            type="button"
-            className="btn primary"
-            onClick={() => void handleAdd()}
-            disabled={entryLoading || !text.trim()}
-          >
-            {entryLoading ? STR.entries.checking : STR.entries.add}
+          <p className="mic-caption">{voice === 'working' ? STR.entries.voiceWorking : STR.entries.micHeroLabel}</p>
+          <button type="button" className="btn linklike type-instead" onClick={() => { setShowType((v) => !v); if (!showType) window.setTimeout(() => entryBoxRef.current?.focus(), 50) }}>
+            {showType ? STR.entries.hideType : STR.entries.typeInstead}
           </button>
         </div>
+        {showType && (
+          <>
+            <label className="field-label" htmlFor="entry-text">{STR.entries.typeLabel}</label>
+            <textarea id="entry-text" ref={entryBoxRef} className="entry-box" rows={3} placeholder={STR.entries.typePlaceholder} value={text} onChange={(e) => setText(e.target.value)} disabled={entryLoading} />
+            {entryError && (<p className="message error" role="alert">{entryError}</p>)}
+            <div className="row">
+              <button type="button" className="btn primary" onClick={() => void handleAdd()} disabled={entryLoading || !text.trim()}>
+                {entryLoading ? STR.entries.checking : STR.entries.add}
+              </button>
+            </div>
+          </>
+        )}
         {voiceError && (
           <div>
             <p className="message error" role="alert">
@@ -776,9 +873,9 @@ export default function App(): JSX.Element {
       </section>
 
       {draft && (
-        <section className="card draft" aria-label={STR.entries.confirmTitle} aria-live="polite">
+        <section className="card draft confirm-card" aria-label={STR.entries.confirmTitle} aria-live="polite">
           <h2>{STR.entries.confirmTitle}</h2>
-          <p className="readback">
+          <p className="readback readback-large">
             {readBackSentence(
               draft.type,
               shownItem,
@@ -905,22 +1002,9 @@ export default function App(): JSX.Element {
         </section>
       )}
         </div>
-      <section className="card entries-totals" aria-label={STR.entries.todayTotals}>
-        <div className="totals">
-          <div className="total">
-            <span className="total-label">{STR.entries.todaySales}</span>
-            <strong>{formatKES(todaySales)}</strong>
-          </div>
-          <div className="total">
-            <span className="total-label">{STR.entries.todaySpent}</span>
-            <strong>{formatKES(todaySpent)}</strong>
-          </div>
-        </div>
-      </section>
         <div className="entries-ledger">
-      <section className="card" aria-label={STR.entries.ledgerTitle}>
-        <h2>{STR.entries.ledgerTitle}</h2>
-
+      <section className="card" aria-label={STR.entries.todayEntries}>
+        <h2>{STR.entries.todayEntries}</h2>
         <div className="ledger-scroll">
           {ledgerLoading && (
             <div aria-label={STR.entries.ledgerLoading}>
@@ -931,54 +1015,80 @@ export default function App(): JSX.Element {
           )}
           {!ledgerLoading && ledgerError && (
             <div>
-              <p className="message error" role="alert">
-                {ledgerError}
-              </p>
-              <button type="button" className="btn secondary" onClick={() => void loadLedger()}>
-                {STR.common.retry}
-              </button>
+              <p className="message error" role="alert">{ledgerError}</p>
+              <button type="button" className="btn secondary" onClick={() => void loadLedger()}>{STR.common.retry}</button>
             </div>
           )}
-          {!ledgerLoading && !ledgerError && ledger.length === 0 && (
+          {!ledgerLoading && !ledgerError && todayEntries.length === 0 && (
             <div className="empty-state">
-              <p>{STR.entries.ledgerEmpty}</p>
+              <p>{STR.entries.todayEmpty}</p>
+              <button type="button" className="btn primary" onClick={() => void handleMic()}>{STR.entries.todayEmptyAction}</button>
             </div>
           )}
-          {!ledgerLoading && !ledgerError && ledger.length > 0 && (
-            <LedgerGroups ledger={ledger} />
+          {!ledgerLoading && !ledgerError && todayEntries.length > 0 && (
+            <ul className="timeline-list">{todayEntries.slice(0, 10).map((e) => <TimelineRow key={e.id} entry={e} />)}</ul>
           )}
         </div>
       </section>
+      {earlierEntries.length > 0 && (
+        <section className="card" aria-label={STR.entries.earlierEntries}>
+          <h2>{STR.entries.earlierEntries}</h2>
+          <LedgerGroups ledger={earlierEntries} />
+        </section>
+      )}
         </div>
       </div>
         </div>
         ) : (
-          <AuthScreen
-            notice={authNotice}
-            mode={authMode}
-            onModeChange={setAuthMode}
-            onDone={handleLoggedIn}
-          />
+          <AuthScreen notice={authNotice} mode={authMode} onModeChange={setAuthMode} onDone={handleLoggedIn} />
+        )
+      ) : tab === 'customers' ? (
+        me ? (
+          <section className="card" aria-label={STR.customers.title}>
+            <h2>{STR.customers.title}</h2>
+            {ledgerLoading ? <p className="message">{STR.customers.loading}</p> : ledgerError ? (
+              <div><p className="message error" role="alert">{ledgerError}</p><button type="button" className="btn secondary" onClick={() => void loadLedger()}>{STR.common.retry}</button></div>
+            ) : <CustomersList ledger={ledger} onSpeak={() => void handleMic()} />}
+          </section>
+        ) : (
+          <AuthScreen notice={authNotice} mode={authMode} onModeChange={setAuthMode} onDone={handleLoggedIn} />
         )
       ) : tab === 'credit' ? (
         <Credit
           key={me ? `shop-${me.shop_id}` : 'demo'}
           demo={!me}
-          onAuthRequest={(next) => {
-            setAuthMode(next)
-            setTab('entries')
-          }}
+          onAuthRequest={(next) => { setAuthMode(next); setTab('today') }}
           onUnauthorized={handleUnauthorized}
         />
-      ) : me ? (
-        <Passport key={`shop-${me.shop_id}`} onUnauthorized={handleUnauthorized} />
+      ) : moreView === 'passport' && me ? (
+        <div>
+          <button type="button" className="btn linklike" onClick={() => setMoreView('menu')}>{STR.app.tabs.more}</button>
+          <Passport key={`shop-${me.shop_id}`} onUnauthorized={handleUnauthorized} />
+        </div>
       ) : (
-        <AuthScreen
-          notice={authNotice}
-          mode={authMode}
-          onModeChange={setAuthMode}
-          onDone={handleLoggedIn}
-        />
+        <div className="more-layout">
+          <section className="card" aria-label={STR.app.moreTitle}>
+            <h2>{STR.app.moreTitle}</h2>
+            {me ? (
+              <button type="button" className="more-row" onClick={() => setMoreView('passport')}><TabIcon kind="passport" /><span>{STR.app.tabs.passport}</span></button>
+            ) : (
+              <button type="button" className="more-row" onClick={() => { setAuthMode('login'); setTab('today') }}><TabIcon kind="passport" /><span>{STR.app.tabs.passport}</span></button>
+            )}
+            <div className="more-row static"><span className="more-label">{STR.app.accountTitle}</span><span>{me ? me.shop_name : STR.app.login}</span></div>
+            {me ? (
+              <button type="button" className="btn secondary block" onClick={() => void handleLogout()}>{STR.app.logout}</button>
+            ) : (
+              <button type="button" className="btn primary block" onClick={() => { setAuthMode('login'); setTab('today') }}>{STR.app.login}</button>
+            )}
+            <div className="more-row static"><span className="more-label">{STR.app.language}</span><span>{STR.app.languageValue}</span></div>
+            <p className="hint">{STR.app.languageSoon}</p>
+            <div className="more-row static">
+              <span className="more-label">{theme === 'dark' ? STR.app.themeLight : STR.app.themeDark}</span>
+              <button type="button" className="theme-toggle" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')} aria-pressed={theme === 'dark'}>{theme === 'dark' ? STR.app.themeLight : STR.app.themeDark}</button>
+            </div>
+          </section>
+          {!me && <p className="demo-banner" role="note">{STR.app.demoBanner}</p>}
+        </div>
       )}
       </div>
     </main>

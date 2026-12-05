@@ -150,6 +150,12 @@ const PAIRS = [
   ['--band-ready', '--track', 'ui'],
   ['--band-strong', '--track', 'ui'],
   ['--recording-ring', '--card', 'ui'],
+  ['--money-ink', '--card', 'text'],
+  ['--money-ink', '--soft', 'text'],
+  ['--money-ink', '--bg', 'text'],
+  ['--accent-ink', '--card', 'text'],
+  ['--accent-ink', '--bg', 'text'],
+  ['--on-accent', '--accent', 'text'],
 ]
 
 for (const theme of ['light', 'dark']) {
